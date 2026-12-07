@@ -240,6 +240,22 @@ static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle      s_act_h       = S5_KEY_INVALID_HANDLE;
 static uint8_t          s_picker_open = 0u;
 static uint16_t         s_picker_scroll = 0u;
+static volatile int32_t s_picker_browse_scroll = -1; /* visible-row offset, -1 follows selection */
+static uint8_t          s_picker_touch_enabled = 0u;
+static volatile uint32_t s_picker_touch_epoch = 1u;
+
+static void lut17_picker_invalidate_touch(void) {
+    (void)s5_atomic_fetch_add_u32(&s_picker_touch_epoch, 1u);
+    s5_dmb_sy();
+}
+
+static void lut17_picker_close(void) {
+    if (!s_picker_open)
+        return;
+    s_picker_open = 0u;
+    s_picker_browse_scroll = -1;
+    lut17_picker_invalidate_touch();
+}
 
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
@@ -1290,6 +1306,7 @@ static void __attribute__((noinline)) apply_labidx_titles(void) {
 }
 
 static void scan_sd_luts(void) {
+    lut17_picker_invalidate_touch();
     s_catalog_cnt = 0u;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_labidx_mask); ++i)
         s_labidx_mask[i] = 0u;
@@ -4111,7 +4128,7 @@ static void lut17_on_deinit(void) {
     s_rescan_due        = 0u;
     s_enabled           = 0;
     s_lv_sync           = 0;
-    s_picker_open       = 0u;
+    lut17_picker_close();
     s_hud_h             = S5_UI_INVALID_HANDLE;
     s_smp.shutting_down = 1u;
     s_smp.running       = 0u;
@@ -4636,7 +4653,9 @@ static void set_dither(void *ctx, int32_t v) {
 static void set_all_styles(void *ctx, int32_t v) {
     (void)ctx;
     s_all_styles = (v < LUT_APPLY_VLOG_CUSTOM || v > LUT_APPLY_MATCH) ? LUT_APPLY_ALL : v;
+    s_picker_browse_scroll = -1;
     s_picker_scroll = 0u;
+    lut17_picker_invalidate_touch();
     lut17_sync_photo_state();
     sync_liveview_isp();
     lut17_invalidate_hud();
@@ -4687,7 +4706,7 @@ static void set_picker_key(void *ctx, int32_t v) {
     if (v > PICKER_KEY_OFF) v = PICKER_KEY_OFF;
     s_picker_key = v;
     if (s_picker_key == PICKER_KEY_OFF)
-        s_picker_open = 0u;
+        lut17_picker_close();
 
     uint32_t kid = 0u;
     if (s_picker_key == PICKER_KEY_AF_MODE)      kid = S5_KEY_ID_AF_MODE;
@@ -4749,6 +4768,91 @@ static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
  * ============================================================================ */
 
 #define PICKER_VIS_ROWS 6u
+#define PICKER_ROW_HEIGHT 48
+#define PICKER_ROW_LEFT_INSET 14
+#define PICKER_ROW_WIDTH_INSET 34
+#define PICKER_TOUCH_SLOP 12
+
+enum { PICKER_TOUCH_NONE = -1, PICKER_TOUCH_TRACK = -2 };
+
+typedef enum {
+    PICKER_GESTURE_TAP,
+    PICKER_GESTURE_VERTICAL,
+    PICKER_GESTURE_HORIZONTAL,
+    PICKER_GESTURE_TRACK,
+} Lut17PickerGesture;
+
+typedef struct {
+    uint32_t epoch;
+    int32_t left, right, top, track_right, track_top, track_height;
+    uint16_t rows[PICKER_VIS_ROWS];
+    uint16_t scroll, max_scroll;
+    uint8_t count, filter;
+} Lut17PickerTouchFrame;
+
+typedef struct {
+    uint32_t epoch;
+    int32_t row, x, y, track_top, track_height;
+    uint16_t scroll, max_scroll;
+    uint8_t filter;
+    Lut17PickerGesture gesture;
+} Lut17PickerTouchHold;
+
+/* The renderer publishes the latest painted bounds without making the raw
+ * touch path wait for EGL or contend for the LUT reconfiguration lock. */
+static Lut17PickerTouchFrame s_picker_touch_frames[2];
+static volatile uint32_t s_picker_touch_published;
+static Lut17PickerTouchHold s_picker_touch_claim = { .row = PICKER_TOUCH_NONE };
+static Lut17PickerTouchHold s_picker_touch_down = { .row = PICKER_TOUCH_NONE };
+
+static void lut17_picker_publish_touch(const Lut17PickerTouchFrame *frame) {
+    uint32_t next = s_picker_touch_published + 1u;
+    s_picker_touch_frames[next & 1u] = *frame;
+    s5_dmb_sy();
+    s_picker_touch_published = next;
+}
+
+static int lut17_picker_touch_at(int32_t x, int32_t y, Lut17PickerTouchHold *hit) {
+    if (!s_picker_touch_enabled || !s_picker_open || s_unloading)
+        return 0;
+    uint32_t published = s_picker_touch_published;
+    s5_dmb_sy();
+    const volatile Lut17PickerTouchFrame *frame = &s_picker_touch_frames[published & 1u];
+    if (frame->count == 0u)
+        return 0;
+    Lut17PickerTouchHold candidate = {
+        .epoch = frame->epoch, .row = PICKER_TOUCH_NONE, .x = x, .y = y,
+        .track_top = frame->track_top, .track_height = frame->track_height,
+        .scroll = frame->scroll, .max_scroll = frame->max_scroll,
+        .filter = frame->filter, .gesture = PICKER_GESTURE_TAP,
+    };
+    if (x >= frame->right && x < frame->track_right && candidate.max_scroll > 0u &&
+        candidate.track_height > 1 && y >= candidate.track_top &&
+        y < candidate.track_top + candidate.track_height) {
+        candidate.row = PICKER_TOUCH_TRACK;
+        candidate.gesture = PICKER_GESTURE_TRACK;
+    } else {
+        int32_t top = frame->top;
+        if (x < frame->left || x >= frame->right || y < top)
+            return 0;
+        uint32_t slot = (uint32_t)(y - top) / PICKER_ROW_HEIGHT;
+        if (slot >= PICKER_VIS_ROWS || slot >= frame->count)
+            return 0;
+        candidate.row = frame->rows[slot];
+    }
+    s5_dmb_sy();
+    if (published != s_picker_touch_published || candidate.epoch != s_picker_touch_epoch)
+        return 0;
+    *hit = candidate;
+    return 1;
+}
+
+static int lut17_picker_touch_hit(void *ctx, int32_t x, int32_t y) {
+    (void)ctx;
+    /* Called once per physical DOWN, before the UI heartbeat drains events. */
+    s_picker_touch_claim.row = PICKER_TOUCH_NONE;
+    return lut17_picker_touch_at(x, y, &s_picker_touch_claim);
+}
 
 static int lut17_is_trigger_key(uint32_t key) {
     if (key == 0u)
@@ -4855,23 +4959,24 @@ static uint32_t lut17_row_to_vis(uint32_t row, uint8_t ft, int *found) {
     return v;
 }
 
-static void lut17_sync_picker_scroll(uint32_t row) {
-    uint8_t ft = lut17_picker_filter();
-    int found = 0;
-    uint32_t sel = lut17_row_to_vis(row, ft, &found);
-    if (!found)
-        sel = 0u;
-    uint32_t total = lut17_vis_count(ft);
-    uint32_t sc = (uint32_t)s_picker_scroll;
+static uint32_t lut17_picker_max_scroll(uint32_t total) {
+    return total > PICKER_VIS_ROWS ? total - PICKER_VIS_ROWS : 0u;
+}
+
+static uint32_t lut17_picker_reveal_scroll(uint32_t sc, uint32_t sel, uint32_t max_scroll) {
     if (sel < sc)
         sc = sel;
     else if (sel >= sc + PICKER_VIS_ROWS)
         sc = sel - PICKER_VIS_ROWS + 1u;
-    if (total <= PICKER_VIS_ROWS)
-        sc = 0u;
-    else if (sc > total - PICKER_VIS_ROWS)
-        sc = total - PICKER_VIS_ROWS;
-    s_picker_scroll = (uint16_t)sc;
+    return sc <= max_scroll ? sc : max_scroll;
+}
+
+static void lut17_sync_picker_scroll(uint32_t row) {
+    uint8_t ft = lut17_picker_filter();
+    int found = 0;
+    uint32_t sel = lut17_row_to_vis(row, ft, &found);
+    uint32_t max_scroll = lut17_picker_max_scroll(lut17_vis_count(ft));
+    s_picker_scroll = (uint16_t)lut17_picker_reveal_scroll(s_picker_scroll, found ? sel : 0u, max_scroll);
 }
 
 static void lut17_picker_select_row(uint32_t row) {
@@ -4884,10 +4989,117 @@ static void lut17_picker_select_row(uint32_t row) {
         s_enabled = 1;
         set_mode(0, (int32_t)row);
     }
+    if (s_picker_browse_scroll >= 0) {
+        s_picker_scroll = (uint16_t)s_picker_browse_scroll;
+        s_picker_browse_scroll = -1;
+    }
+    lut17_picker_invalidate_touch();
     lut17_sync_picker_scroll(row);
     if (s_api && s_api->ui_mark_cfg_dirty)
         s_api->ui_mark_cfg_dirty();
     lut17_invalidate_hud();
+}
+
+static int lut17_picker_touch_alive(const Lut17PickerTouchHold *hold) {
+    if (!s_picker_open || s_unloading || hold->row == PICKER_TOUCH_NONE ||
+        hold->epoch != s_picker_touch_epoch ||
+        hold->filter != lut17_picker_filter())
+        return 0;
+
+    uint32_t published = s_picker_touch_published;
+    s5_dmb_sy();
+    const volatile Lut17PickerTouchFrame *frame = &s_picker_touch_frames[published & 1u];
+    int painted = frame->count > 0u && frame->epoch == hold->epoch && frame->filter == hold->filter;
+    s5_dmb_sy();
+    return painted && published == s_picker_touch_published;
+}
+
+static int lut17_picker_same_touch(const Lut17PickerTouchHold *hold, int32_t x, int32_t y) {
+    Lut17PickerTouchHold hit;
+    return lut17_picker_touch_at(x, y, &hit) && hit.row == hold->row &&
+           hit.epoch == hold->epoch &&
+           hit.filter == hold->filter && hit.scroll == hold->scroll;
+}
+
+static void lut17_picker_redraw(void) {
+    lut17_invalidate_hud();
+    if (s_api && s_api->fw_commit_ui)
+        s_api->fw_commit_ui();
+}
+
+static void lut17_picker_browse_to(int32_t scroll, uint32_t max_scroll) {
+    if (scroll < 0) scroll = 0;
+    if ((uint32_t)scroll > max_scroll) scroll = (int32_t)max_scroll;
+    if (s_picker_browse_scroll == scroll)
+        return;
+    s_picker_browse_scroll = scroll;
+    lut17_picker_redraw();
+}
+
+static void lut17_picker_drag_track(const Lut17PickerTouchHold *hold, int32_t y) {
+    int32_t span = hold->track_height - 1;
+    int32_t pos = y - hold->track_top;
+    /* Clamp the finger before scaling, including when dragged past either end. */
+    if (pos < 0) pos = 0;
+    if (pos > span) pos = span;
+    lut17_picker_browse_to((pos * (int32_t)hold->max_scroll) / span, hold->max_scroll);
+}
+
+static void lut17_picker_on_touch(void *ctx, uint32_t action, int32_t x, int32_t y) {
+    (void)ctx;
+    if (action == S5_UI_TOUCH_CANCEL) {
+        s_picker_touch_down.row = PICKER_TOUCH_NONE;
+        return;
+    }
+
+    if (action == S5_UI_TOUCH_DOWN) {
+        const Lut17PickerTouchHold claim = s_picker_touch_claim;
+        s_picker_touch_claim.row = PICKER_TOUCH_NONE;
+        s_picker_touch_down.row = PICKER_TOUCH_NONE;
+        if (x == claim.x && y == claim.y && lut17_picker_touch_alive(&claim) &&
+            lut17_picker_same_touch(&claim, x, y)) {
+            s_picker_touch_down = claim;
+            if (claim.gesture == PICKER_GESTURE_TRACK)
+                lut17_picker_drag_track(&claim, y);
+        }
+        return;
+    }
+
+    Lut17PickerTouchHold hold = s_picker_touch_down;
+    if (!lut17_picker_touch_alive(&hold)) {
+        s_picker_touch_down.row = PICKER_TOUCH_NONE;
+        return;
+    }
+
+    int32_t dx = x - hold.x, dy = y - hold.y;
+    int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    if (hold.gesture == PICKER_GESTURE_TAP && (ax > PICKER_TOUCH_SLOP || ay > PICKER_TOUCH_SLOP)) {
+        hold.gesture = ax > ay ? PICKER_GESTURE_HORIZONTAL : PICKER_GESTURE_VERTICAL;
+        s_picker_touch_down.gesture = hold.gesture;
+    }
+    if (action == S5_UI_TOUCH_UP)
+        s_picker_touch_down.row = PICKER_TOUCH_NONE;
+
+    switch (hold.gesture) {
+    case PICKER_GESTURE_TRACK:
+        lut17_picker_drag_track(&hold, y);
+        break;
+    case PICKER_GESTURE_VERTICAL:
+        lut17_picker_browse_to((int32_t)hold.scroll - dy / PICKER_ROW_HEIGHT, hold.max_scroll);
+        break;
+    case PICKER_GESTURE_HORIZONTAL:
+        /* The single-LUT picker has no adjacent tab. */
+        break;
+    case PICKER_GESTURE_TAP:
+        if (!lut17_picker_same_touch(&hold, x, y)) {
+            s_picker_touch_down.row = PICKER_TOUCH_NONE;
+        } else if (action == S5_UI_TOUCH_UP) {
+            lut17_picker_select_row((uint32_t)hold.row);
+            if (s_api && s_api->fw_commit_ui)
+                s_api->fw_commit_ui();
+        }
+        break;
+    }
 }
 
 static void lut17_draw_text_trunc(int32_t x, int32_t y, uint8_t style, uint8_t col,
@@ -4971,6 +5183,18 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     int32_t cx = 24;
     int32_t cy = (surf_h >= 570) ? 76 : ((surf_h - ch) / 2);
     if (cy < 8) cy = 8;
+    int32_t list_y = cy + 62;
+    int32_t row_h = PICKER_ROW_HEIGHT;
+    Lut17PickerTouchFrame touch = {
+        .epoch = s_picker_touch_epoch,
+        .left = cx + PICKER_ROW_LEFT_INSET,
+        .right = cx + PICKER_ROW_LEFT_INSET + cw - PICKER_ROW_WIDTH_INSET,
+        .top = list_y,
+        .track_right = cx + cw,
+        .track_top = list_y + 4,
+        .track_height = (int32_t)PICKER_VIS_ROWS * row_h - 8,
+    };
+    int touch_lcd = s_picker_touch_enabled && surf_w == 960 && surf_h == 640;
 
     /* 1. Smoked dark-glass card + frosted 1px border (pure SRC_OVER blend) */
     s_api->gfx_fill_rrect(cx - 1, cy - 1, cw + 2, ch + 2, 15, 0xFFFFFF32u);
@@ -4978,11 +5202,19 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
 
     /* 2. Header bar with Lumix Amber accent + active slot counter */
     uint32_t sel = lut17_active_picker_row();
-    lut17_sync_picker_scroll(sel);
     uint8_t ft = lut17_picker_filter();
     int sel_found = 0;
     uint32_t vsel = lut17_row_to_vis(sel, ft, &sel_found);
     uint32_t vtotal = lut17_vis_count(ft);
+    uint32_t max_scroll = lut17_picker_max_scroll(vtotal);
+    const int32_t browsing = s_picker_browse_scroll;
+    if (browsing < 0)
+        s_picker_scroll = (uint16_t)lut17_picker_reveal_scroll(s_picker_scroll, sel_found ? vsel : 0u, max_scroll);
+    uint32_t scroll = (browsing < 0) ? s_picker_scroll : (uint32_t)browsing;
+    if (scroll > max_scroll) scroll = max_scroll;
+    touch.filter = ft;
+    touch.scroll = (uint16_t)scroll;
+    touch.max_scroll = (uint16_t)max_scroll;
 
     s_api->gfx_fill_rrect(cx + 18, cy + 18, 4, 24, 2, 0xF0AD14FFu);
     char hdr[32];
@@ -5018,16 +5250,15 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
 
     /* 3. Scrollable LUT catalog rows (6 visible rows) */
     uint32_t total_rows = vtotal;
-    int32_t list_y = cy + 62;
-    int32_t row_h  = 48;
-
     for (uint32_t v = 0u; v < PICKER_VIS_ROWS; ++v) {
-        uint32_t vi = (uint32_t)s_picker_scroll + v;
+        uint32_t vi = scroll + v;
         if (vi >= total_rows)
             break;
         uint32_t row = lut17_vis_to_row(vi, ft);
         int32_t ry = list_y + (int32_t)v * row_h;
         int is_sel = (row == sel);
+        if (touch_lcd)
+            touch.rows[touch.count++] = (uint16_t)row;
 
         const char *rlabel = (row == 0u || !s_catalog)
             ? "关闭 (直通)"
@@ -5037,7 +5268,8 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
             : ((s_catalog[row - 1u].grid == 33u) ? "33" : "17");
 
         if (is_sel)
-            s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
+            s_api->gfx_fill_rrect(touch.left, ry + 3, touch.right - touch.left,
+                                  row_h - 6, 8, 0xF0AD14F0u);
 
         uint8_t lcol = is_sel ? S5_UI_COL_DARK : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
         lut17_draw_text_trunc(cx + 26, ry + 13, 1u, lcol, cw - 108, 0, rlabel);
@@ -5054,15 +5286,14 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
                              is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, rtag);
     }
 
-    if (total_rows > PICKER_VIS_ROWS) {
+    if (max_scroll > 0u) {
         int32_t trk_x = cx + cw - 10;
-        int32_t trk_y = list_y + 4;
-        int32_t trk_h = (int32_t)PICKER_VIS_ROWS * row_h - 8;
+        int32_t trk_y = touch.track_top;
+        int32_t trk_h = touch.track_height;
         s_api->gfx_fill_rrect(trk_x, trk_y, 3, trk_h, 1, 0xFFFFFF20u);
         int32_t th = (trk_h * (int32_t)PICKER_VIS_ROWS) / (int32_t)total_rows;
         if (th < 28) th = 28;
-        uint32_t max_sc = total_rows - PICKER_VIS_ROWS;
-        int32_t ty = trk_y + ((trk_h - th) * (int32_t)s_picker_scroll) / (int32_t)max_sc;
+        int32_t ty = trk_y + ((trk_h - th) * (int32_t)scroll) / (int32_t)max_scroll;
         s_api->gfx_fill_rrect(trk_x, ty, 3, th, 1, 0xF0AD14CCu);
     }
 
@@ -5099,6 +5330,9 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     s_api->gfx_fill_rrect(cx + 16, cy + 422, cw - 32, 1, 0, 0xFFFFFF1Au);
     lut17_draw_text_trunc(cx + 20, cy + 436, 1u, S5_UI_COL_MUTED, cw - 40, 0,
                           "上下/拨轮选  左右强度  快门收起");
+
+    if (s_picker_touch_enabled)
+        lut17_picker_publish_touch(&touch);
 }
 
 static int lut17_is_live_shooting(void) {
@@ -5134,7 +5368,7 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     if (s_unloading || !s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
         return;
     if (!lut17_is_live_shooting() || !lut17_has_active_picker()) {
-        s_picker_open = 0u;
+        lut17_picker_close();
         return;
     }
     /* Synchronize with heartbeat SD rescan so EGL never reads a partially-rebuilt s_catalog[] */
@@ -5150,16 +5384,17 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 static int lut17_hud_on_key(void *ctx, uint32_t key) {
     (void)ctx;
     if (s_unloading || !lut17_has_active_picker()) {
-        s_picker_open = 0u;
+        lut17_picker_close();
         return 0;
     }
     if (!lut17_is_live_shooting()) {
-        s_picker_open = 0u;
+        lut17_picker_close();
         return 0;
     }
 
     if (!s_picker_open) {
         if (lut17_is_trigger_key(key)) {
+            lut17_picker_invalidate_touch();
             s_picker_open = 1u;
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
@@ -5168,6 +5403,7 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
         return 0;
     }
 
+    lut17_picker_invalidate_touch();
     /* Expanded picker state: handle navigation / live preview / strength / collapse */
     /* Navigate in filtered (visible) index space; a filtered-out active LUT steps to the list edges */
     uint8_t ft = lut17_picker_filter();
@@ -5199,13 +5435,13 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
         return 1;
     }
     if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || lut17_is_trigger_key(key)) {
-        s_picker_open = 0u;
+        lut17_picker_close();
         return 1;
     }
 
     /* Any other camera action (Half-Shutter S1, Full-Shutter S2, Q.Menu, Play, Delete, Disp, etc.):
      * collapse immediately to the 1-line LUT badge and pass the key straight through to firmware! */
-    s_picker_open = 0u;
+    lut17_picker_close();
     if (s_api) {
         if (s_api->ui_invalidate) s_api->ui_invalidate();
         if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
@@ -5216,7 +5452,7 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
 static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
     (void)ctx;
     if (s_unloading || !ev || !lut17_is_live_shooting()) {
-        s_picker_open = 0u;
+        lut17_picker_close();
         return S5_KEY_PASS;
     }
     if (ev->ev_flags & S5_KEY_EV_PRESS) {
@@ -5225,8 +5461,11 @@ static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
             (void)s_api->ui_set_hud_visible(s_hud_h, 1);
         if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
             (void)s_api->key_set_active(s_key_h, 1);
-        s_picker_open = s_picker_open ? 0u : 1u;
         if (s_picker_open) {
+            lut17_picker_close();
+        } else {
+            lut17_picker_invalidate_touch();
+            s_picker_open = 1u;
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
         }
@@ -5292,7 +5531,7 @@ static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
     }
     if (ev->ui_key == 0u) {
         if (s_picker_open) {
-            s_picker_open = 0u;
+            lut17_picker_close();
             if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
             if (s_api && s_api->fw_commit_ui)  s_api->fw_commit_ui();
         }
@@ -5563,8 +5802,14 @@ int s5_plugin_init(const S5CoreApi *api) {
             .on_key        = (s_key_h != S5_KEY_INVALID_HANDLE) ? 0 : lut17_hud_on_key,
         };
         s_hud_h = api->ui_register_hud(&hud_spec);
-        if (s_hud_h >= 0)
+        if (s_hud_h >= 0) {
+            if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_set_hud_touch) + sizeof(api->ui_set_hud_touch)) &&
+                api->ui_set_hud_touch) {
+                s_picker_touch_enabled = api->ui_set_hud_touch(s_hud_h, lut17_picker_touch_hit,
+                                                               lut17_picker_on_touch) == 0;
+            }
             (void)api->ui_set_hud_visible(s_hud_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+        }
     }
 
     /* Attach uiTSK heartbeat BL hook last (zero rollback needed on earlier errors; removed in lut17_on_deinit) */
