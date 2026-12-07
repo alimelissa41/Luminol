@@ -13,6 +13,7 @@ Examples:
   python3 tools/s5_dev.py unload cavetst.s5p
   python3 tools/s5_dev.py log --follow
   python3 tools/s5_dev.py mem 0x079FC000 0x4EB000 --audit-ff
+  python3 tools/s5_dev.py af-boxes af-run.jsonl --count 100 --interval-ms 50
   python3 tools/s5_dev.py key open
   python3 tools/s5_dev.py press menu down set
   python3 tools/s5_dev.py screen out.png
@@ -23,6 +24,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -83,6 +85,13 @@ PHYS_KEY_MAP = {
 DEVLINK_MAGIC = 0x4B4E4C44  # "DLNK"
 LEDGER_MAGIC = 0x474C5053   # "SPLG"
 MAX_TX_CHUNK = 262144       # 256 KiB
+
+# DC-S5 V2.90, issue #72: four signed coordinates and a raw status byte
+# at offset 17 in a 20-byte slot. The other bytes, status meanings
+# and the mapping to the camera display require hardware validation.
+AF_BOX_ADDRESS = 0x090C5D30 + 0x90C
+AF_BOX_SLOT = struct.Struct("<4i4B")
+AF_BOX_BYTES = 3 * AF_BOX_SLOT.size
 
 # Real DC-S5 OSD framebuffer geometry (physical 1024 px stride, visible top-left 960x640, [A,B,G,R])
 OSD_FB_WIDTH = 960
@@ -659,6 +668,80 @@ def cmd_mem(ptp: S5PtpClient, args: argparse.Namespace) -> None:
             print(f"  ... ({len(out) - 256:,} more bytes; pass --out <file> to save all)")
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def cmd_af_boxes(ptp: S5PtpClient, args: argparse.Namespace) -> None:
+    """Collect unsynchronised host observations of all three V2.90 AF slots."""
+    interval = args.interval_ms * 1_000_000
+    checkpoint = (0, 0)  # File position and valid sample count after the last complete JSONL row.
+    try:
+        output = args.out.open("x", encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise SystemExit(f"Cannot create capture file: {exc}") from exc
+
+    with output:
+        try:
+            origin = time.monotonic_ns()
+            print("[af-boxes] Capture start (host t ~ 0 ms)", file=sys.stderr, flush=True)
+            next_read = origin
+            for _ in range(args.count):
+                delay = next_read - time.monotonic_ns()
+                if delay > 0:
+                    time.sleep(delay / 1_000_000_000)
+                started = time.monotonic_ns()
+                # Pace from the actual start; an overrun never builds a catch-up queue.
+                next_read = started + interval
+                record = {"t_ms": (started - origin) / 1_000_000, "boxes": None}
+                fatal_error = False
+                try:
+                    _, _, data = ptp.transact(OP_MEM_READ, (AF_BOX_ADDRESS, AF_BOX_BYTES), expect_data_in=True)
+                except (PtpError, OSError) as exc:
+                    ended = time.monotonic_ns()
+                    record["error"] = str(exc) or type(exc).__name__
+                    # A DeviceBusy response completes its transaction. After a USB
+                    # timeout/disconnect or protocol fault, the session may be out of sync.
+                    fatal_error = not isinstance(exc, PtpError) or exc.rc != PTP_RC_DEVICE_BUSY
+                else:
+                    ended = time.monotonic_ns()
+                    if len(data) == AF_BOX_BYTES:
+                        boxes = []
+                        for slot, (x1, y1, x2, y2, byte16, flag, byte18, byte19) in enumerate(
+                            AF_BOX_SLOT.iter_unpack(data)
+                        ):
+                            box = {"slot": slot, "flag": flag, "rect": [x1, y1, x2, y2]}
+                            if args.include_unknown_bytes:
+                                box["unknown_bytes"] = [byte16, byte18, byte19]
+                            boxes.append(box)
+                        record["boxes"] = boxes
+                    else:
+                        record["error"] = f"Expected {AF_BOX_BYTES} bytes, received {len(data)}"
+                record["end_ms"] = (ended - origin) / 1_000_000
+                output.write(json.dumps(record, separators=(",", ":")) + "\n")
+                output.flush()
+                checkpoint = (output.tell(), checkpoint[1] + (record["boxes"] is not None))
+                if fatal_error:
+                    raise SystemExit(f"AF capture stopped: {record['error']}")
+        except KeyboardInterrupt:
+            saved_position, valid_reads = checkpoint
+            # Remove any partially written final row so the trace can still be replayed.
+            output.seek(saved_position)
+            output.truncate()
+            print(
+                f"AF capture interrupted. Saved {valid_reads}/{args.count} complete AF samples in {args.out}",
+                file=sys.stderr,
+            )
+            raise SystemExit(130) from None
+    _, valid_reads = checkpoint
+    if not valid_reads:
+        raise SystemExit(f"No complete AF samples. See {args.out} for read errors.")
+    print(f"Captured {valid_reads}/{args.count} complete AF samples in {args.out}", file=sys.stderr)
+
+
 def cmd_key(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     key_str = args.key.lower()
     if key_str in UI_KEY_MAP:
@@ -913,6 +996,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem.add_argument("--out", help="Write raw bytes to file")
     p_mem.add_argument("--audit-ff", action="store_true", help="Count non-0xFF bytes across dumped range")
 
+    p_boxes = sub.add_parser("af-boxes", help="Read DC-S5 V2.90 AF rectangle slots as timed JSONL")
+    p_boxes.add_argument("out", type=Path, help="New local JSONL file for the capture")
+    p_boxes.add_argument("--count", type=positive_int, default=100, help="Number of read attempts (default: 100)")
+    p_boxes.add_argument("--interval-ms", type=positive_int, default=50, help="Time between read starts in ms (default: 50)")
+    p_boxes.add_argument(
+        "--include-unknown-bytes", action="store_true",
+        help="Record the raw bytes at offsets 16, 18, and 19 of each slot",
+    )
+
     p_key = sub.add_parser("key", help="Inject synthetic UI key (up/down/left/right/center/back/open/close)")
     p_key.add_argument("key", help="Key name or integer S5_UI_KEY_* code")
 
@@ -944,6 +1036,13 @@ def main() -> None:
     ap = build_parser()
     args = ap.parse_args()
 
+    if args.cmd == "af-boxes":
+        if args.timeout <= 0:
+            ap.error("af-boxes requires a positive USB timeout")
+        if args.pid not in (None, S5_PTP_PID_DEFAULT):
+            ap.error("af-boxes targets the DC-S5 V2.90 PC (Tether) interface, PID 0x2382")
+        args.pid = S5_PTP_PID_DEFAULT  # Do not fall back to another connected Panasonic camera.
+
     # Run any local build BEFORE claiming the camera USB interface so compile
     # errors or long builds never stall/hold the live camera USB session.
     if args.cmd == "push":
@@ -963,6 +1062,7 @@ def main() -> None:
             "unload": cmd_unload,
             "log": cmd_log,
             "mem": cmd_mem,
+            "af-boxes": cmd_af_boxes,
             "key": cmd_key,
             "press": cmd_press,
             "screen": cmd_screen,

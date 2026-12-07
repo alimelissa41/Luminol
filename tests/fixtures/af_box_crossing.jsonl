@@ -1,0 +1,9 @@
+{"t_ms":0,"end_ms":2,"phase":"idle","boxes":[]}
+{"t_ms":50,"end_ms":52,"phase":"half","boxes":[{"slot":0,"flag":1,"rect":[20,10,60,50]}],"target_slot":0}
+{"t_ms":100,"end_ms":102,"boxes":[{"slot":0,"flag":2,"rect":[22,10,62,50]}],"target_slot":0}
+{"t_ms":150,"end_ms":152,"boxes":[{"slot":1,"flag":1,"rect":[160,10,200,50]},{"slot":2,"flag":2,"rect":[24,10,64,50]}],"target_slot":2}
+{"t_ms":200,"end_ms":202,"boxes":[{"slot":0,"flag":2,"rect":[80,10,120,50]},{"slot":1,"flag":1,"rect":[26,10,66,50]}],"target_slot":1}
+{"t_ms":250,"end_ms":252,"boxes":[{"slot":0,"flag":1,"rect":[50,10,90,50]},{"slot":1,"flag":2,"rect":[28,10,68,50]}],"target_slot":1}
+{"t_ms":300,"end_ms":302,"boxes":[{"slot":2,"flag":1,"rect":[40,10,80,50]}],"target_slot":null}
+{"t_ms":350,"end_ms":352,"phase":"burst","boxes":[{"slot":2,"flag":1,"rect":[38,10,78,50]}]}
+{"t_ms":400,"end_ms":402,"phase":"idle","boxes":[]}
