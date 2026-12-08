@@ -64,7 +64,7 @@ class ObservationTrace:
             return "partial"
         return "inside"
 
-    def window(self, lo, hi):
+    def window(self, lo, hi, max_gap_ms=None):
         """Summarize complete usable reads within the closed exposure interval."""
         first = bisect_left(self.ends, lo)
         stop = bisect_right(self.starts, hi)
@@ -101,6 +101,8 @@ class ObservationTrace:
             status = "uncertain"
         else:
             status = "matched"
+        if status == "matched" and max_gap_ms is not None and hi - lo > max_gap_ms:
+            status = "uncertain"
         fully_known = status == "matched" and len(selections) >= 2 and "unknown" not in selections
         return {
             "status": status,

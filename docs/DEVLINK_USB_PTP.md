@@ -207,6 +207,46 @@ python tools/af_burst_align.py trials.csv photos.csv
 
 报告按试次、四组实验条件和全体汇总。首张清晰率以全部全按试次为分母，零张和首张不可判单列。第二张起的清晰率只以可判的后续照片为分母。每秒清晰张数用确认清晰的总张数除以全部全按时长，包括零张试次。比率没有对应分母时输出 `null`。
 
+### 单人纵向追焦与停步、转身测试
+
+使用同一个 `af_burst_align.py` 命令，在试次表增加 `lens`、`aperture` 和 `motion` 三列。添加 `af_config` 可区分不同的优先级和运动预测设置。纯照片盲评可以省略 USB 轨迹及曝光时间列。旧 CSV 仍输出原来的四组分析。
+
+```csv
+trial_id,drive_mode,selection_mode,hold_ms,frame_count,lens,aperture,motion,af_config
+h01,H,preselect,2000,3,Meike 85 Pro,1.8,approach,FOCUS/default
+m01,M,preselect,2000,0,Meike 85 Pro,1.8,approach,FOCUS/default
+```
+
+```csv
+trial_id,frame_idx,sharp_label,motion_phase,miss_reason,filename
+h01,1,sharp,,,P1000001.JPG
+h01,2,miss,,back,P1000002.JPG
+h01,3,miss,,motion_blur,P1000003.JPG
+```
+
+- `motion` 支持 `static`（静止）、`approach`（走近）、`recede`（走远）、`stop`（突然停步）、`turn`（原地转身）。`stop` 组逐张标注 `approach`、`recede` 或 `post_stop`。转身时，`eye_hidden` 表示近眼不可见，清晰度填 `unknown`。眼睛重新可见后的连续照片标为 `eye_returned`。无法确认动作阶段可填 `unknown`。
+- 只在 `sharp_label=miss` 时填写 `miss_reason`。用 `front` 或 `back` 记录实际清晰平面在近眼前方或后方，`motion_blur` 记录拖影，`other` 记录其他已知原因，`unknown` 或留空表示看不出来。开启盲评时先标清晰度和偏焦方向，再查阅对焦框及设置。
+- 建议 85mm 与 35mm 分开测试，H/M 交替，每串约两秒，固定路线、光圈、短快门和光线，先关闭闪光。每种动作和档位先各拍五串。保留没有拍到照片的试次，再用独立一批拍摄复查。
+- 报告的 `depth.groups` 按镜头、光圈、H/M、选人方式、AF 设置和动作分组。对照 `metrics.sharp_per_second`、实际张数、`longest_focus_miss_run`（连续可确认偏焦）和 `phases` 内的偏焦方向及涉及的试次数。走近时焦点落后、走远时焦点落前，与滞后假设一致。有选中目标的可靠框记录时，报告另列确认选中的张数。每串的 `depth.metrics.recovery` 记录首次停步后或眼睛返回后，直到第一张清楚之前的已判失败和不可判张数。
+
+#### 可选的离线位置回放
+
+有按镜头校准且已同步的记录时，可以在试次表增加 `depth_trace`、`t0_ms`、`sync_tol_ms` 三列，照片时间沿用 `offset_ms` 和 `offset_tol_ms`。位置文件为 JSONL，相对路径从试次表目录计算。每行给出统一时钟下的 `t_ms`、实际 `lens_pos`、可信的 `target_pos` 和同一连续目标的 `track_id`。两种位置使用同一支镜头的同一位置坐标。目标位置未知时填 `null`，跟踪丢失重获后使用不同的 `track_id`。这里读取的是整理好的位置记录，DevLink 人脸框日志和 DFD 原始分档不能直接作为目标位置输入。
+
+```json
+{"t_ms":120,"lens_pos":845,"target_pos":855,"track_id":"subject-1"}
+{"t_ms":140,"lens_pos":852,"target_pos":864,"track_id":"subject-1"}
+{"t_ms":160,"lens_pos":860,"target_pos":873,"track_id":"subject-1"}
+```
+
+```bash
+python -X utf8 tools/af_burst_align.py trials.csv photos.csv --depth-lead-ms 40 --max-sample-gap-ms 50 > report.json
+```
+
+`--depth-lead-ms` 是离线试验参数，上例 40 ms 仅用于演示。预测使用截至曝光最早估计时刻之前指定提前量的最近三条记录，并与保持最后一个目标位置作比较。报告逐张记下参考范围、所用样本和 `better`、`worse`、`ambiguous` 等回放结果。曝光时间窗口过宽、参考测量未夹住曝光窗口、样本间隔太长、目标无效或跟踪切换时，不评分。默认最大时间窗口和采样间隔都是 50 ms。
+
+回放评估的是轨迹外推相对于保持最后读数的误差，原厂 H 档和镜头实际合焦表现仍由盲评成片判断。选择提前量后，用新的拍摄批次复核，尤其要看停止和折返后的表现。此分析在电脑上运行，镜头控制和固件独立于这份报告。
+
 ---
 
 ## 4. USB PTP 厂商协议规范（`0x9D01..0x9D0C`）

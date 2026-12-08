@@ -11,9 +11,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
+    from .af_burst_depth import (MISS_REASONS, MOTION_PHASES, depth_groups, photo_depth_report,
+                                 trial_depth_report)
     from .af_burst_observations import load_trace
+    from .af_depth_replay import load_depth_trace
 else:
+    from af_burst_depth import (MISS_REASONS, MOTION_PHASES, depth_groups, photo_depth_report,
+                                trial_depth_report)
     from af_burst_observations import load_trace
+    from af_depth_replay import load_depth_trace
 
 
 DRIVE_MODES = ("H", "M")
@@ -34,6 +40,11 @@ class Trial:
     trace: str
     t0_ms: float | None
     sync_tol_ms: float | None
+    lens: str = ""
+    aperture: float | None = None
+    motion: str = ""
+    af_config: str = ""
+    depth_trace: str = ""
 
 
 @dataclass
@@ -43,6 +54,8 @@ class Photo:
     offset_ms: float | None
     offset_tol_ms: float
     filename: str
+    motion_phase: str = ""
+    miss_reason: str | None = None
 
 
 def number(row, key, optional=False):
@@ -103,16 +116,24 @@ def read_trials(path):
                 raise ValueError("hold_ms must be positive")
             frame_count = integer(row, "frame_count", 0)
             trace = row.get("trace", "")
+            lens, motion = row.get("lens", ""), row.get("motion", "")
+            aperture = number(row, "aperture", optional=True)
+            af_config, depth_trace = row.get("af_config", ""), row.get("depth_trace", "")
+            if lens or motion or aperture is not None or af_config or depth_trace:
+                if not lens or not aperture or motion not in MOTION_PHASES:
+                    raise ValueError("depth trials require lens, positive aperture, and motion "
+                                     "(static, approach, recede, stop, or turn)")
             t0 = number(row, "t0_ms", optional=True)
             tol = number(row, "sync_tol_ms", optional=True)
             if (t0 is None) != (tol is None):
                 raise ValueError("t0_ms and sync_tol_ms must be supplied together")
-            if t0 is not None and not trace:
-                raise ValueError("a synchronization anchor requires a trace")
+            if t0 is not None and not (trace or depth_trace):
+                raise ValueError("a synchronization anchor requires a trace or depth_trace")
             if t0 is not None and not math.isfinite(t0 + tol):
                 raise ValueError("exposure window must be finite")
             trials[trial_id] = Trial(trial_id, row["drive_mode"], row["selection_mode"],
-                                     hold_ms, frame_count, trace, t0, tol)
+                                     hold_ms, frame_count, trace, t0, tol, lens, aperture,
+                                     motion, af_config, depth_trace)
         except ValueError as exc:
             raise ValueError(f"{path}:{line}: {exc}") from exc
     if not trials:
@@ -136,6 +157,20 @@ def read_photos(path, trials):
             label = LABELS.get(row["sharp_label"])
             if label is None:
                 raise ValueError("sharp_label must be sharp, miss, unknown, or its Chinese label")
+            phase, reason = row.get("motion_phase", ""), row.get("miss_reason", "")
+            motion = trials[trial_id].motion
+            if phase or reason:
+                if not motion:
+                    raise ValueError("motion_phase and miss_reason require depth trial metadata")
+                if phase and phase not in (*MOTION_PHASES[motion], "unknown"):
+                    raise ValueError(f"invalid motion_phase {phase!r} for motion {motion!r}")
+                if phase == "eye_hidden" and label != "unknown":
+                    raise ValueError("eye_hidden requires an unknown sharp_label")
+                if reason and (label != "miss" or reason not in MISS_REASONS):
+                    raise ValueError("miss_reason requires a miss label and a supported reason")
+            if motion and not phase:
+                phases = MOTION_PHASES[motion]
+                phase = phases[0] if motion != "stop" else "unknown"
             offset = number(row, "offset_ms", optional=True)
             offset_tol = number(row, "offset_tol_ms", optional=True)
             if frame == 1:
@@ -145,7 +180,8 @@ def read_photos(path, trials):
             if offset is None and offset_tol is not None:
                 raise ValueError("offset_tol_ms requires offset_ms")
             photos[trial_id][frame] = Photo(frame, label, offset, offset_tol or 0.0,
-                                            row.get("filename", ""))
+                                            row.get("filename", ""), phase,
+                                            (reason or "unknown") if label == "miss" else None)
         except ValueError as exc:
             raise ValueError(f"{path}:{line}: {exc}") from exc
 
@@ -195,7 +231,7 @@ def metrics(trials):
     }
 
 
-def align_photo(trial, photo, trace):
+def align_photo(trial, photo, trace, max_gap_ms=None):
     result = {
         "frame_idx": photo.frame_idx,
         "filename": photo.filename or None,
@@ -206,7 +242,7 @@ def align_photo(trial, photo, trace):
         "observations": None,
         "finding": None,
     }
-    if not trial.trace:
+    if not (trial.trace or trial.depth_trace):
         result["alignment_status"] = "no_trace"
     elif trial.t0_ms is None:
         result["alignment_status"] = "no_anchor"
@@ -216,9 +252,12 @@ def align_photo(trial, photo, trace):
         center = trial.t0_ms + photo.offset_ms
         tolerance = trial.sync_tol_ms + photo.offset_tol_ms
         lo, hi = center - tolerance, center + tolerance
-        observation = trace.window(lo, hi)
-        result.update(exposure_window_ms=[lo, hi], observations=observation,
-                      alignment_status=observation["status"])
+        result["exposure_window_ms"] = [lo, hi]
+        if trace is None:
+            result["alignment_status"] = "no_trace"
+        else:
+            observation = trace.window(lo, hi, max_gap_ms)
+            result.update(observations=observation, alignment_status=observation["status"])
     return result
 
 
@@ -249,10 +288,14 @@ def annotate_findings(photos):
             photo["finding"] = "miss_target_absent"
 
 
-def build_report(trials_path, photos_path):
+def build_report(trials_path, photos_path, *, depth_lead_ms=None, max_sample_gap_ms=50.0):
+    if not math.isfinite(max_sample_gap_ms) or max_sample_gap_ms <= 0:
+        raise ValueError("max_sample_gap_ms must be finite and positive")
+    if depth_lead_ms is not None and (not math.isfinite(depth_lead_ms) or depth_lead_ms <= 0):
+        raise ValueError("depth_lead_ms must be finite and positive")
     trials = read_trials(trials_path)
     photos = read_photos(photos_path, trials)
-    traces = {}
+    traces, depth_traces = {}, {}
     result = []
     for trial in trials.values():
         trace = None
@@ -261,7 +304,19 @@ def build_report(trials_path, photos_path):
             if path not in traces:
                 traces[path] = load_trace(path)
             trace = traces[path]
-        frames = [align_photo(trial, photo, trace) for photo in photos[trial.trial_id]]
+        depth_trace = None
+        if trial.depth_trace and trial.frame_count:
+            path = (trials_path.parent / trial.depth_trace).resolve()
+            if path not in depth_traces:
+                depth_traces[path] = load_depth_trace(path)
+            depth_trace = depth_traces[path]
+        frames = []
+        for photo in photos[trial.trial_id]:
+            frame = align_photo(trial, photo, trace, max_sample_gap_ms if trial.motion else None)
+            if trial.motion:
+                frame["depth"] = photo_depth_report(frame, photo.motion_phase, photo.miss_reason,
+                                                    depth_trace, max_sample_gap_ms, depth_lead_ms)
+            frames.append(frame)
         annotate_findings(frames)
         report = {
             "trial_id": trial.trial_id, "drive_mode": trial.drive_mode,
@@ -270,6 +325,12 @@ def build_report(trials_path, photos_path):
             "hold_ms": trial.hold_ms, "frame_count": trial.frame_count, "photos": frames,
         }
         report["metrics"] = metrics([report])
+        if trial.motion:
+            report["depth"] = {
+                "lens": trial.lens, "aperture": trial.aperture, "motion": trial.motion,
+                "af_config": trial.af_config or None, "depth_trace": trial.depth_trace or None,
+                "metrics": trial_depth_report(frames),
+            }
         result.append(report)
     groups = [
         {"drive_mode": drive, "selection_mode": selection,
@@ -277,16 +338,27 @@ def build_report(trials_path, photos_path):
                              and trial["selection_mode"] == selection])}
         for drive in DRIVE_MODES for selection in SELECTION_MODES
     ]
-    return {"overall": metrics(result), "groups": groups, "trials": result}
+    report = {"overall": metrics(result), "groups": groups, "trials": result}
+    if any(trial.motion for trial in trials.values()):
+        report["depth"] = {
+            "lead_ms": depth_lead_ms, "max_sample_gap_ms": max_sample_gap_ms,
+            "groups": depth_groups(result, metrics),
+        }
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trials", type=Path, help="trial CSV with one row per shutter hold")
     parser.add_argument("photos", type=Path, help="blind-review CSV with one row per photo")
+    parser.add_argument("--depth-lead-ms", type=float,
+                        help="positive lead time for scoring offline depth predictions")
+    parser.add_argument("--max-sample-gap-ms", type=float, default=50.0,
+                        help="largest allowed gap or exposure uncertainty for depth evidence")
     args = parser.parse_args()
     try:
-        report = build_report(args.trials, args.photos)
+        report = build_report(args.trials, args.photos, depth_lead_ms=args.depth_lead_ms,
+                              max_sample_gap_ms=args.max_sample_gap_ms)
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError, OverflowError) as exc:
         parser.exit(1, f"{exc}\n")

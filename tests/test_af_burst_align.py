@@ -17,6 +17,8 @@ TRIAL_COLUMNS = (
 PHOTO_COLUMNS = (
     "trial_id", "frame_idx", "sharp_label", "offset_ms", "offset_tol_ms", "filename",
 )
+DEPTH_TRIAL_COLUMNS = ("lens", "aperture", "motion", "af_config", "depth_trace")
+DEPTH_PHOTO_COLUMNS = ("motion_phase", "miss_reason")
 
 
 def person(slot):
@@ -38,6 +40,16 @@ def photo(trial_id, frame_idx, label, offset="", tolerance="", filename=""):
     return (trial_id, frame_idx, label, offset, tolerance, filename)
 
 
+def depth_trial(trial_id, motion, count, *, lens="Meike 85", drive="H", aperture=1.8,
+                trace="", depth_trace="", t0="", tol=""):
+    return (*trial(trial_id, drive, "preselect", 2000, count, trace, t0, tol),
+            lens, aperture, motion, "FOCUS/default", depth_trace)
+
+
+def depth_photo(trial_id, frame_idx, label, *, phase="", reason="", offset=""):
+    return (*photo(trial_id, frame_idx, label, offset), phase, reason)
+
+
 class BurstAlignmentTests(unittest.TestCase):
     @staticmethod
     def write_csv(path, columns, rows):
@@ -46,15 +58,15 @@ class BurstAlignmentTests(unittest.TestCase):
             writer.writerow(columns)
             writer.writerows(rows)
 
-    def run_cli(self, trials, photos, trace=None):
+    def run_cli(self, trials, photos, trace=None, *, depth=False, samples=None, options=()):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             inputs = root / "inputs"
             inputs.mkdir()
             trials_path = inputs / "trials.csv"
             photos_path = inputs / "photos.csv"
-            self.write_csv(trials_path, TRIAL_COLUMNS, trials)
-            self.write_csv(photos_path, PHOTO_COLUMNS, photos)
+            self.write_csv(trials_path, TRIAL_COLUMNS + (DEPTH_TRIAL_COLUMNS if depth else ()), trials)
+            self.write_csv(photos_path, PHOTO_COLUMNS + (DEPTH_PHOTO_COLUMNS if depth else ()), photos)
             if trace is not None:
                 capture = inputs / "captures"
                 capture.mkdir()
@@ -62,13 +74,17 @@ class BurstAlignmentTests(unittest.TestCase):
                     "".join(json.dumps(row) + "\n" for row in trace),
                     encoding="utf-8-sig",
                 )
+            if samples is not None:
+                (inputs / "depth.jsonl").write_text(
+                    "".join(json.dumps(row) + "\n" for row in samples), encoding="utf-8",
+                )
             return subprocess.run(
-                [sys.executable, str(ALIGN), str(trials_path), str(photos_path)],
+                [sys.executable, "-X", "utf8", str(ALIGN), str(trials_path), str(photos_path), *options],
                 cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=10,
             )
 
-    def report(self, trials, photos, trace=None):
-        result = self.run_cli(trials, photos, trace)
+    def report(self, trials, photos, trace=None, **kwargs):
+        result = self.run_cli(trials, photos, trace, **kwargs)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -96,6 +112,7 @@ class BurstAlignmentTests(unittest.TestCase):
             ],
         )
         overall = report["overall"]
+        self.assertNotIn("depth", report)
         self.assertEqual(overall["trial_count"], 3)
         self.assertEqual(overall["frame_count"], 6)
         self.assertEqual(overall["hold_ms"], 4000)
@@ -291,6 +308,117 @@ class BurstAlignmentTests(unittest.TestCase):
             observation(99, 101, person(0), selected_slot=2, phase="burst"),
         ]
         self.assert_error(trials, photos, r"af\.jsonl:\s*(?:line )?2:.*selected_slot", trace)
+
+
+    def test_depth_groups_keep_configurations_and_signed_evidence_separate(self):
+        report = self.report(
+            [depth_trial("near", "approach", 4), depth_trial("far", "recede", 2),
+             depth_trial("none", "approach", 0), depth_trial("mid", "approach", 0, drive="M"),
+             depth_trial("wide", "approach", 0, lens="35"),
+             depth_trial("stopped_down", "approach", 0, aperture=2.8)],
+            [depth_photo("near", 1, "miss", reason="back"),
+             depth_photo("near", 2, "miss", reason="motion_blur"),
+             depth_photo("near", 3, "miss", reason="back"),
+             depth_photo("near", 4, "sharp"),
+             depth_photo("far", 1, "miss", reason="front"),
+             depth_photo("far", 2, "miss", reason="back")],
+            depth=True,
+        )
+        near, far, mid, wide, stopped_down = report["depth"]["groups"]
+        self.assertEqual(near["metrics"]["zero_frame_trials"], 1)
+        self.assertEqual(near["metrics"]["sharp_per_second"], 0.25)
+        self.assertEqual(near["longest_focus_miss_run"], 1)
+        near_phase = near["phases"]["approach"]
+        self.assertEqual(near_phase["lag_consistent_frames"], 2)
+        self.assertEqual(near_phase["lag_consistent_trials"], 1)
+        self.assertEqual(near_phase["lag_consistent_target_selected_frames"], 0)
+        self.assertEqual(near_phase["miss_reasons"]["motion_blur"], 1)
+        self.assertEqual(far["phases"]["recede"]["lag_consistent_frames"], 1)
+        self.assertEqual(far["phases"]["recede"]["lag_opposite_frames"], 1)
+        self.assertEqual((mid["drive_mode"], wide["lens"], stopped_down["aperture"]), ("M", "35", 2.8))
+
+    def test_recovery_uses_separate_stop_and_eye_return_phases(self):
+        report = self.report(
+            [depth_trial("stop", "stop", 4), depth_trial("turn", "turn", 3)],
+            [depth_photo("stop", 1, "miss", phase="approach", reason="back"),
+             depth_photo("stop", 2, "miss", phase="post_stop", reason="back"),
+             depth_photo("stop", 3, "unknown", phase="post_stop"),
+             depth_photo("stop", 4, "sharp", phase="post_stop"),
+             depth_photo("turn", 1, "unknown", phase="eye_hidden"),
+             depth_photo("turn", 2, "miss", phase="eye_returned"),
+             depth_photo("turn", 3, "sharp", phase="eye_returned")],
+            depth=True,
+        )
+        stop, turn = report["trials"]
+        recovery = stop["depth"]["metrics"]["recovery"]["post_stop"]
+        self.assertEqual(recovery["first_sharp_frame"], 4)
+        self.assertEqual(recovery["misses_before_first_sharp"], 1)
+        self.assertEqual(recovery["unknown_before_first_sharp"], 1)
+        self.assertIsNone(stop["photos"][1]["depth"]["lag_direction"])
+        self.assertEqual(turn["depth"]["metrics"]["recovery"]["eye_returned"]["first_sharp_frame"], 3)
+
+    def test_wide_sparse_box_window_does_not_confirm_selected_subject(self):
+        report = self.report(
+            [depth_trial("a", "approach", 1, trace="captures/af.jsonl", t0=455, tol=445)],
+            [depth_photo("a", 1, "miss", reason="back")],
+            [observation(0, 2),
+             observation(50, 52, person(0), target_slot=0, selected_slot=0),
+             observation(1000, 1002)],
+            depth=True,
+        )
+        frame = report["trials"][0]["photos"][0]
+        self.assertEqual(frame["alignment_status"], "uncertain")
+        self.assertEqual(frame["depth"]["camera_selection"], "unknown")
+        self.assertEqual(frame["depth"]["lag_direction"], "consistent")
+
+    def test_causal_replay_keeps_good_approach_and_bad_stop_outcomes(self):
+        samples = [{"t_ms": t, "target_pos": min(t, 100), "lens_pos": min(t, 100) - 5,
+                    "track_id": "subject"} for t in range(0, 151, 10)]
+        report = self.report(
+            [depth_trial("a", "stop", 2, depth_trace="depth.jsonl", t0=80, tol=5)],
+            [depth_photo("a", 1, "sharp", phase="approach"),
+             depth_photo("a", 2, "miss", phase="post_stop", reason="front", offset=60)],
+            depth=True, samples=samples, options=("--depth-lead-ms", "55"),
+        )
+        first, second = [f["depth"]["telemetry"] for f in report["trials"][0]["photos"]]
+        self.assertEqual(first["observed_lens_minus_target_range"], [-5, -5])
+        self.assertEqual(first["prediction"]["input_times_ms"], [0, 10, 20])
+        self.assertEqual(first["prediction"]["score"], "better")
+        self.assertEqual(second["prediction"]["predicted_target"], 140)
+        self.assertEqual(second["prediction"]["score"], "worse")
+
+    def test_depth_replay_does_not_score_through_gaps_or_changes_of_track(self):
+        for samples, status in (
+            ([{"t_ms": t, "target_pos": t, "lens_pos": t, "track_id": "a"} for t in (10, 190)],
+             "missing_or_discontinuous_reference"),
+            ([{"t_ms": t, "target_pos": t, "lens_pos": t, "track_id": "a" if t < 100 else "b"}
+              for t in range(0, 141, 10)], "missing_or_discontinuous_reference"),
+            ([{"t_ms": t, "target_pos": t, "lens_pos": t, "track_id": "a"}
+              for t in range(0, 96, 5)], "unbracketed"),
+        ):
+            with self.subTest(status=status):
+                report = self.report(
+                    [depth_trial("a", "approach", 1, depth_trace="depth.jsonl", t0=100, tol=5)],
+                    [depth_photo("a", 1, "unknown")], depth=True, samples=samples,
+                    options=("--depth-lead-ms", "25"),
+                )
+                telemetry = report["trials"][0]["photos"][0]["depth"]["telemetry"]
+                self.assertEqual(telemetry, {"status": status})
+
+    def test_depth_rejects_inconsistent_labels_and_corrupt_telemetry(self):
+        result = self.run_cli(
+            [depth_trial("t", "turn", 1)], [depth_photo("t", 1, "miss", phase="eye_hidden")],
+            depth=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("eye_hidden requires", result.stderr)
+        result = self.run_cli(
+            [depth_trial("a", "approach", 1, depth_trace="depth.jsonl", t0=1, tol=0)],
+            [depth_photo("a", 1, "sharp")], depth=True,
+            samples=[{"t_ms": 1, "lens_pos": 10, "target_pos": 10}],
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, r"depth\.jsonl: line 1:.*track_id")
 
 
 if __name__ == "__main__":
