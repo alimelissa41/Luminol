@@ -11,6 +11,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "../sdk/src/s5_ui_touch.h"
 #include "s5_devlink.h"
 #include <stddef.h>
 #include "s5_sched_abi.h"
@@ -247,6 +248,204 @@ static volatile uint32_t        s_pre_poff_done  = 0u;
 
 static void dummy_stub(void) {}
 
+#ifndef S5_HOST_TEST
+#define VA_UI_TOUCH_MESSAGE_CALL 0x06475BCCu
+
+enum {
+    REAR_TOUCH_DOWN = 1u,
+    REAR_TOUCH_UP = 2u,
+    REAR_TOUCH_MOVE = 3u,
+    REAR_TOUCH_WIDTH = 640u,
+    REAR_TOUCH_HEIGHT = 480u,
+    REAR_LCD_WIDTH = UI_REAR_WIDTH,
+    REAR_LCD_HEIGHT = UI_REAR_HEIGHT,
+    TOUCH_QUEUE_SIZE = 16u,
+};
+
+typedef enum {
+    TOUCH_OWNER_NONE,
+    TOUCH_OWNER_STOCK,
+    TOUCH_OWNER_MENU,
+} CoreTouchOwner;
+
+typedef struct {
+    uint32_t epoch;
+    uint16_t x;
+    uint16_t y;
+    uint8_t action;
+} CoreTouchEvent;
+
+static void (*s_next_touch_message)(uint16_t *packet);
+static S5HookId s_touch_hook_id = S5_HOOK_INVALID_ID;
+static CoreTouchEvent s_touch_queue[TOUCH_QUEUE_SIZE];
+static uint32_t s_touch_read;
+static uint32_t s_touch_write;
+static CoreTouchOwner s_touch_owner;
+static uint32_t s_touch_source_epoch;
+static uint32_t s_touch_ui_epoch;
+static uint8_t s_touch_accepting;
+static uint8_t s_touch_ui_down;
+static uint8_t s_touch_cancel_pending;
+
+static int core_touch_menu_open(void) {
+    return s5_ui_is_open() || s5_ui_is_dialog_open();
+}
+
+static int core_touch_rear_lcd_active(void) {
+    return !s_powering_off && S5_VAR_UI_DISPLAY_INDEX == 0u &&
+           g_ui_diag.used_w == REAR_LCD_WIDTH && g_ui_diag.used_h == REAR_LCD_HEIGHT;
+}
+
+static int core_touch_route_active(void) {
+    return core_touch_rear_lcd_active() && core_touch_menu_open();
+}
+
+static void core_touch_cancel_queued(void) {
+    s_touch_read = s_touch_write;
+    s_touch_accepting = 0u;
+    s_touch_cancel_pending = s_touch_ui_down;
+}
+
+/* Both this hook and the heartbeat run on uiTSK001. Defer callbacks until the
+ * heartbeat, after the firmware has released the incoming message. */
+static void core_touch_enqueue(uint8_t action, uint16_t x, uint16_t y) {
+    uint32_t next = (s_touch_write + 1u) % TOUCH_QUEUE_SIZE;
+    if (s_touch_read == next) {
+        /* An incomplete gesture must never activate a menu item. */
+        core_touch_cancel_queued();
+        return;
+    }
+    s_touch_queue[s_touch_write] = (CoreTouchEvent){
+        .epoch = s_touch_source_epoch,
+        .x = x,
+        .y = y,
+        .action = action,
+    };
+    s_touch_write = next;
+}
+
+static void core_hook_touch_message(uint16_t *packet) {
+    if (!packet) {
+        s_next_touch_message(packet);
+        return;
+    }
+
+    uint32_t phase = packet[4];
+    uint32_t raw_x = packet[0];
+    uint32_t raw_y = packet[1];
+    int valid_point = raw_x < REAR_TOUCH_WIDTH && raw_y < REAR_TOUCH_HEIGHT;
+    uint16_t x = (uint16_t)(raw_x * REAR_LCD_WIDTH / REAR_TOUCH_WIDTH);
+    uint16_t y = (uint16_t)(raw_y * REAR_LCD_HEIGHT / REAR_TOUCH_HEIGHT);
+    int menu_open = !s_powering_off && core_touch_menu_open();
+    if (phase == REAR_TOUCH_DOWN) {
+        s_touch_owner = menu_open ? TOUCH_OWNER_MENU : TOUCH_OWNER_STOCK;
+        /* Arm at physical DOWN, never retroactively on the next heartbeat. */
+        s_touch_source_epoch = menu_open ? s5_ui_touch_ready_epoch() : 0u;
+        s_touch_accepting = s_touch_source_epoch && valid_point && core_touch_rear_lcd_active();
+    }
+
+    CoreTouchOwner owner = s_touch_owner;
+    int accepting = s_touch_accepting;
+    if (phase == REAR_TOUCH_UP) {
+        s_touch_owner = TOUCH_OWNER_NONE;
+        s_touch_accepting = 0u;
+    }
+    if (owner == TOUCH_OWNER_STOCK || (owner == TOUCH_OWNER_NONE && !menu_open)) {
+        s_next_touch_message(packet);
+        return;
+    }
+
+    /* The owner chosen on DOWN keeps the entire contact, including a tail
+     * arriving after Luminol closes the interface. */
+    s5_fw_ui_release_message(packet);
+    if (owner == TOUCH_OWNER_NONE || !accepting)
+        return;
+
+    if (!valid_point || !core_touch_route_active() ||
+        s_touch_source_epoch != s5_ui_touch_epoch()) {
+        core_touch_cancel_queued();
+        return;
+    }
+    switch (phase) {
+    case REAR_TOUCH_DOWN: core_touch_enqueue(S5_UI_TOUCH_DOWN, x, y); break;
+    case REAR_TOUCH_MOVE: core_touch_enqueue(S5_UI_TOUCH_MOVE, x, y); break;
+    case REAR_TOUCH_UP:   core_touch_enqueue(S5_UI_TOUCH_UP, x, y);   break;
+    default:             core_touch_cancel_queued();                       break;
+    }
+}
+
+static void core_touch_cancel_ui(void) {
+    if (s_touch_ui_down) {
+        s_touch_ui_down = 0u;
+        (void)s5_ui_handle_touch(S5_UI_TOUCH_CANCEL, 0, 0);
+    }
+}
+
+static void core_touch_install(void) {
+    if (!s5_ui_touch_heartbeat_ready()) {
+        s5_log_str("[core] rear touch unavailable (UI heartbeat)\n");
+        return;
+    }
+    /* Verified stock BL to 0x0686697C. An unknown callsite leaves stock touch
+     * untouched even if its replacement bytes happen to encode another BL. */
+    const volatile uint16_t *site = (const volatile uint16_t *)(uintptr_t)VA_UI_TOUCH_MESSAGE_CALL;
+    if (site[0] != 0xF3F0u || site[1] != 0xFED6u) {
+        s5_log_str("[core] rear touch unavailable (firmware fingerprint)\n");
+        return;
+    }
+    if (s5_hook_bl(VA_UI_TOUCH_MESSAGE_CALL, (void *)core_hook_touch_message,
+                   &s_touch_hook_id, (void **)&s_next_touch_message) != S5_HOOK_OK)
+        s5_log_str("[core] rear touch hook unavailable\n");
+}
+
+static void core_touch_reset(void) {
+    s_touch_hook_id = S5_HOOK_INVALID_ID;
+    s_next_touch_message = 0;
+    s_touch_read = s_touch_write = 0u;
+    s_touch_owner = TOUCH_OWNER_NONE;
+    s_touch_accepting = s_touch_ui_down = s_touch_cancel_pending = 0u;
+}
+#endif
+
+void s5_core_drain_touch(void) {
+#ifndef S5_HOST_TEST
+    if (s_touch_hook_id == S5_HOOK_INVALID_ID ||
+        (s_touch_read == s_touch_write && !s_touch_accepting &&
+         !s_touch_ui_down && !s_touch_cancel_pending))
+        return;
+
+    if (!core_touch_rear_lcd_active() ||
+        (s_touch_accepting && s_touch_owner != TOUCH_OWNER_NONE &&
+         (!core_touch_route_active() ||
+          s_touch_source_epoch != s5_ui_touch_epoch())))
+        core_touch_cancel_queued();
+    if (s_touch_cancel_pending) {
+        s_touch_cancel_pending = 0u;
+        core_touch_cancel_ui();
+    }
+
+    while (s_touch_read != s_touch_write) {
+        CoreTouchEvent event = s_touch_queue[s_touch_read];
+        s_touch_read = (s_touch_read + 1u) % TOUCH_QUEUE_SIZE;
+        if (!core_touch_route_active() || event.epoch != s5_ui_touch_epoch()) {
+            core_touch_cancel_ui();
+            continue;
+        }
+        if (event.action == S5_UI_TOUCH_DOWN) {
+            core_touch_cancel_ui();
+            s_touch_ui_epoch = event.epoch;
+        } else if (!s_touch_ui_down || s_touch_ui_epoch != event.epoch) {
+            continue;
+        }
+        if (event.action == S5_UI_TOUCH_UP)
+            s_touch_ui_down = 0u;
+        int handled = s5_ui_handle_touch(event.action, event.x, event.y);
+        if (event.action == S5_UI_TOUCH_DOWN)
+            s_touch_ui_down = handled != 0;
+    }
+#endif
+}
+
 /* Pre-power-off flush (runs at BL 0x066BFE9A BEFORE EEPROM NAND commit & BEFORE SD unmount):
  * safely closes any active DevLink FILE_WRITE stream, flushes dirty KV to SD while mounted,
  * and gracefully tears down s5_net / MT6630 while CPU3 Linux & PMIC SPI are still live. */
@@ -288,6 +487,9 @@ static void core_hook_power_off(void) {
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
+#ifndef S5_HOST_TEST
+        core_touch_reset();
+#endif
         s5_kv_shutdown_poweroff();
         s5_heap_shutdown_poweroff();
         s_hk_power_off  = S5_HOOK_INVALID_ID;
@@ -331,6 +533,9 @@ int core_shutdown(void) {
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
+#ifndef S5_HOST_TEST
+    core_touch_reset();
+#endif
     s5_kv_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
@@ -358,6 +563,9 @@ static void core_cold_reboot(void) {
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
+#ifndef S5_HOST_TEST
+    core_touch_reset();
+#endif
     s5_kv_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
@@ -532,6 +740,9 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     uint32_t t_hk0 = s5_sys_tick_ms();
     s5_devlink_init();
     s5_ui_install_hooks();
+#ifndef S5_HOST_TEST
+    core_touch_install();
+#endif
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
                      &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,

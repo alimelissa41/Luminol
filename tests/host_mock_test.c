@@ -10,6 +10,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "../sdk/src/s5_ui_touch.h"
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
@@ -771,6 +772,288 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0 && m_hud_open == 0 && m_hud_last_key == S5_UI_KEY_SHUTTER_HALF);
     assert(s5_ui_handle_key(S5_UI_KEY_FN2) == 1 && m_hud_open == 1);
     assert(s5_ui_set_hud_visible(hh, 0) == 0);
+}
+
+static uint32_t touch_layout_frame;
+
+static void touch_set_i32(void *ctx, int32_t value) {
+    /* Simulate EGL starting a frame from another task before the edit ends. */
+    touch_layout_frame = s5_ui_touch_frame_begin();
+    t_set_i32(ctx, value);
+}
+
+static void touch_lcd_frame(void) {
+    g_ui_diag.used_w = 960;
+    g_ui_diag.used_h = 640;
+    uint32_t epoch = s5_ui_touch_frame_begin();
+    assert(epoch != 0u);
+    UiTouchFrame lcd = {0};
+    S5UiHandle ids[S5_UI_PAGE_MAX_VIS];
+    S5UiHandle page = s5_ui_get_current_page();
+    uint32_t top;
+    s5_ui_get_nav_view(NULL, &top, NULL, NULL);
+    uint32_t count = s5_ui_collect_visible_items(page, ids, S5_UI_PAGE_MAX_VIS);
+    ui_touch_capture_rows(&lcd, page, top, count, ids);
+    const S5UiDialogView *dlg = s5_ui_get_active_dialog();
+    lcd.buttons = dlg ? dlg->btn_count : 0u;
+    s5_ui_touch_frame_presented(epoch, &lcd);
+}
+
+static void touch_tap(int32_t x, int32_t y) {
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, x, y) == 1);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, x, y) == 1);
+}
+
+static void test_touch_menu(void) {
+    const uint32_t lut_id = 0x4C555431u;
+    const uint32_t flash_id = 0x464C5348u;
+    static const char *const lut_choices[] = {"Off", "A", "B"};
+    int32_t first_lut = 1, second_lut = 0, flash_guard = 0, fn2_preview = 0;
+
+    s5_ui_init();
+    S5UiHandle lut = s5_ui_add_l1_tab("LUT", lut_id);
+    S5UiHandle flash = s5_ui_add_l1_tab("Flash", flash_id);
+    S5UiHandle playback = s5_ui_add_l2_tab(flash, "Playback");
+    S5UiHandle preview = s5_ui_add_l2_tab(flash, "Preview");
+    assert(lut > 0 && flash > 0 && playback > 0 && preview > 0);
+
+    const S5UiItemSpec first = {
+        .plugin_fourcc = lut_id, .item_id = 2u, .kind = S5_UI_ENUM,
+        .label = "First LUT", .enum_labels = lut_choices, .enum_count = 3u,
+        .ctx = &first_lut, .get_val = t_get_i32, .set_val = t_set_i32,
+    };
+    const S5UiItemSpec second = {
+        .plugin_fourcc = lut_id, .item_id = 60u, .kind = S5_UI_ENUM,
+        .label = "Second LUT", .enum_labels = lut_choices, .enum_count = 3u,
+        .ctx = &second_lut, .get_val = t_get_i32, .set_val = t_set_i32,
+    };
+    const S5UiItemSpec guard = {
+        .plugin_fourcc = flash_id, .item_id = 10u, .kind = S5_UI_TOGGLE,
+        .label = "Playback guard", .ctx = &flash_guard,
+        .get_val = t_get_i32, .set_val = t_set_i32,
+    };
+    const S5UiItemSpec fn2 = {
+        .plugin_fourcc = flash_id, .item_id = 11u, .kind = S5_UI_TOGGLE,
+        .label = "Fn2 ambient preview", .ctx = &fn2_preview,
+        .get_val = t_get_i32, .set_val = touch_set_i32,
+    };
+    assert(s5_ui_register_item(lut, &first) >= 0);
+    assert(s5_ui_register_item(lut, &second) >= 0);
+    assert(s5_ui_register_item(playback, &guard) >= 0);
+    assert(s5_ui_register_item(preview, &fn2) >= 0);
+
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 100) == 0);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100) == 0);
+    s5_ui_open(lut);
+    assert(s5_ui_get_current_page() == lut);
+
+    /* Only releasing an armed tap on a rendered row changes its value. */
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 180) == 1);
+    assert(second_lut == 0);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 180) == 1);
+    assert(second_lut == 0);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 180) == 1);
+    assert(first_lut == 1 && second_lut == 1);
+    touch_tap(450, 180);
+    assert(first_lut == 1 && second_lut == 2);
+    touch_tap(450, 180);
+    assert(first_lut == 1 && second_lut == 0);
+
+    /* A drag out and back, a cancel, and an intervening physical key all
+     * invalidate the pending release. */
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 180) == 1);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_MOVE, 450, 550) == 1);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 180) == 1);
+    assert(second_lut == 0);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 180) == 1);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_CANCEL, -1, -1) == 1);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 180) == 1);
+    assert(second_lut == 0);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 180) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 180) == 1);
+    assert(first_lut == 1 && second_lut == 0);
+
+    /* Switch to the flash tab and both L2 pages without mutating LUT. */
+    touch_tap(80, 180);
+    assert(s5_ui_get_current_page() == playback);
+    touch_tap(650, 100);
+    assert(flash_guard == 1 && fn2_preview == 0);
+    touch_tap(200, 180);
+    assert(s5_ui_get_current_page() == preview);
+    touch_layout_frame = UINT32_MAX;
+    touch_tap(650, 100);
+    assert(touch_layout_frame == 0u && s5_ui_touch_frame_begin() != 0u);
+    assert(flash_guard == 1 && fn2_preview == 1 && first_lut == 1 && second_lut == 0);
+
+    /* A modal shields the rows below it and only its actual button fires. */
+    const S5UiDialogSpec dlg = {
+        .title = "Confirm", .message = "Test touch", .btn_left = "No", .btn_right = "Yes",
+        .default_btn = 0u, .on_result = t_dlg_cb,
+    };
+    m_dlg_res = -99;
+    assert(s5_ui_show_dialog(&dlg) == 0);
+    touch_tap(650, 100);
+    assert(s5_ui_is_dialog_open() && m_dlg_res == -99 && fn2_preview == 1);
+    touch_tap(540, 420); /* A rapid double-tap cannot confirm. */
+    assert(s5_ui_is_dialog_open() && m_dlg_res == -99);
+    s5_ui_on_poll_tick(400u);
+    touch_tap(540, 420);
+    assert(!s5_ui_is_dialog_open() && m_dlg_res == 1);
+
+    /* A stale LCD frame and an EVF frame must not arm a new action. */
+    touch_lcd_frame();
+    const uint32_t stale = s5_ui_touch_frame_begin();
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);
+    s5_ui_touch_frame_presented(stale, &(UiTouchFrame){0});
+    (void)s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 100);
+    (void)s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100);
+    assert(fn2_preview == 1);
+    g_ui_diag.used_w = 1024;
+    g_ui_diag.used_h = 768;
+    s5_ui_touch_frame_presented(s5_ui_touch_frame_begin(), 0);
+    (void)s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 100);
+    (void)s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100);
+    assert(fn2_preview == 1);
+
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 100) == 1);
+    /* A failed LCD presentation cancels the contact before the next frame. */
+    s5_ui_touch_frame_presented(s5_ui_touch_frame_begin(), 0);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100) == 1);
+    assert(fn2_preview == 1);
+
+    /* Half-press still closes the panel. The old release cannot affect the
+     * native view or be applied to an item when the panel reopens. */
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 450, 100) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 1);
+    assert(!s5_ui_is_open());
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100) == 0);
+    s5_ui_open(preview);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 450, 100) == 1);
+    assert(fn2_preview == 1);
+    s5_ui_close(0);
+    puts("[PASS] Touch menu: selection, LUT2 on/off, flash tabs, modal, cancellation, EVF, shutter exit");
+}
+
+
+static int touch_actions;
+static void touch_action(void *ctx) {
+    (void)ctx;
+    ++touch_actions;
+}
+
+static void touch_show_confirm(void *ctx) {
+    const S5UiDialogSpec dlg = {
+        .title = "Selected files", .message = "Proceed?", .btn_left = "No", .btn_right = "Yes",
+        .default_btn = 0u, .on_result = t_dlg_cb,
+    };
+    (void)ctx;
+    assert(s5_ui_show_dialog(&dlg) == 0);
+}
+
+static void test_touch_range_actions(void) {
+    const uint32_t id = 0x54455354u;
+    int32_t number = 40;
+    s5_ui_init();
+    S5UiHandle page = s5_ui_add_l1_tab("Range", id);
+    S5UiItemSpec step = {
+        .plugin_fourcc = id, .item_id = 1u, .kind = S5_UI_INT,
+        .label = "Photo", .int_min = 1, .int_max = 100, .int_step = 1,
+        .ctx = &number, .get_val = t_get_i32, .set_val = t_set_i32, .on_action = touch_action,
+    };
+    assert(s5_ui_register_item(page, &step) >= 0);
+    S5UiItemSpec action = {
+        .plugin_fourcc = id, .kind = S5_UI_ACTION,
+        .label = "Review", .on_action = touch_show_confirm,
+    };
+    for (uint16_t i = 2; i <= 5; ++i) {
+        action.item_id = i;
+        assert(s5_ui_register_item(page, &action) >= 0);
+    }
+    s5_ui_open(page);
+    touch_actions = 0;
+    touch_tap(310, 125);
+    assert(number == 39 && touch_actions == 0);
+    touch_tap(870, 125);
+    assert(number == 40 && touch_actions == 0);
+    touch_tap(590, 125);
+    assert(number == 40 && touch_actions == 1);
+    touch_lcd_frame();
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 310, 125));
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 590, 125));
+    assert(number == 40 && touch_actions == 1);
+
+    /* The fifth row overlaps the right dialog button. Both a duplicated
+     * release and a second contact begun too soon must be ignored. */
+    m_dlg_res = -99;
+    touch_tap(590, 420);
+    assert(s5_ui_is_dialog_open() && m_dlg_res == -99);
+    assert(!s5_ui_touch_ready_epoch());
+    touch_lcd_frame();
+    assert(!s5_ui_touch_ready_epoch());
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 590, 420));
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 590, 420));
+    s5_ui_on_poll_tick(400u);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 590, 420));
+    assert(s5_ui_is_dialog_open() && m_dlg_res == -99);
+
+    /* Replacing the dialog halfway through a valid tap disarms it. */
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_DOWN, 590, 420));
+    touch_show_confirm(NULL);
+    touch_lcd_frame();
+    s5_ui_on_poll_tick(400u);
+    assert(s5_ui_handle_touch(S5_UI_TOUCH_UP, 590, 420));
+    assert(s5_ui_is_dialog_open() && m_dlg_res == -99);
+    touch_tap(320, 420);
+    assert(!s5_ui_is_dialog_open() && m_dlg_res == 0);
+    s5_ui_close(0);
+    puts("[PASS] Touch range: INT decrement/SET/increment, action, dialog debounce and replacement");
+}
+
+static void test_touch_paging(void) {
+    S5UiHandle pages[8], sub[8];
+    s5_ui_init();
+    for (unsigned i = 0; i < 8; ++i) {
+        pages[i] = s5_ui_add_l1_tab("Plugin", 1u + i);
+        assert(pages[i] >= 0);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        sub[i] = s5_ui_add_l2_tab(pages[7], "Submenu");
+        assert(sub[i] >= 0);
+    }
+    for (unsigned i = 0; i < 12; ++i) {
+        S5UiItemSpec action = {
+            .plugin_fourcc = 8u, .item_id = (uint16_t)(i + 1), .kind = S5_UI_ACTION,
+            .label = "Item", .on_action = touch_action,
+        };
+        assert(s5_ui_register_item(sub[7], &action) >= 0);
+    }
+    s5_ui_open(pages[0]);
+    touch_actions = 0;
+    touch_tap(222, 615);
+    assert(s5_ui_get_current_page() == sub[0]);
+    touch_tap(450, 615);
+    assert(s5_ui_get_current_page() == sub[7]);
+    touch_tap(945, 580);
+    uint32_t cursor, top;
+    s5_ui_get_nav_view(&cursor, &top, NULL, NULL);
+    assert(cursor == 11 && top == 5 && touch_actions == 0);
+    touch_tap(800, 550);
+    assert(touch_actions == 1);
+    touch_tap(20, 601);
+    assert(s5_ui_get_current_page() == pages[0]);
+    s5_ui_close(0);
+    puts("[PASS] Touch paging: both menu rails, scrollbar and collapsed rail");
 }
 
 static int buf_contains_ascii(const uint8_t *buf, uint32_t len, const char *needle) {
@@ -4171,6 +4454,9 @@ static void test_burst_logic(void) {
 int main(void) {
     test_hook_engine();
     test_ui_framework();
+    test_touch_menu();
+    test_touch_range_actions();
+    test_touch_paging();
     test_kv_service();
     test_net_and_stream_fs();
     test_fs_v2_ops();

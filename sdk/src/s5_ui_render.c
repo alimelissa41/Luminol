@@ -14,6 +14,7 @@
  *   - SoftFP-ABI, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
+#include "s5_ui_touch.h"
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sdk.h"
@@ -1370,10 +1371,8 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
 
     /* 2. Centered borderless square charcoal dialog over pure black 74% scrim (scaled for 3.0" LCD legibility) */
-    int32_t dw = (vp_w >= 760) ? 720 : (vp_w - 48);
-    int32_t dh = 344;
-    int32_t dx = (vp_w - dw) / 2;
-    int32_t dy = (vp_h - dh) / 2;
+    UiLayoutRect card = ui_dialog_bounds(vp_w, vp_h);
+    int32_t dw = card.w, dh = card.h, dx = card.x, dy = card.y;
     int32_t hdr_h = 80;
 
     ui_fill_solid_rect(surf_h, dx, dy, dw, dh, C_SURF);
@@ -1411,20 +1410,11 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     }
 
     /* 5. Action Buttons — focused = cut-tr 12px Lumix Amber, unfocused = borderless muted charcoal */
-    int32_t by = dy + dh - 82;
-    int32_t bh = 58;
-    int32_t bw = 236;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
-        int32_t bx;
-        if (cnt == 1u) {
-            bx = dx + (dw - bw) / 2;
-        } else {
-            int32_t gap = 32;
-            int32_t total_w = bw * 2 + gap;
-            bx = dx + (dw - total_w) / 2 + (int32_t)b * (bw + gap);
-        }
+        UiLayoutRect button = ui_dialog_button(card, cnt, b);
+        int32_t bx = button.x, by = button.y, bw = button.w, bh = button.h;
 
         int focused = (b == dlg->focus_btn);
         if (focused) {
@@ -1445,22 +1435,6 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         }
     }
 }
-
-/* Unified 4-sided LIST container padding (12px separating every list from dividers/header/footer/scrollbar)
- * with seamless stacked 70px rows, symmetric 10px|4px|10px left accent bar spacing, and matching 4px scrollbar. */
-#define S5_UI_HDR_H            80
-#define S5_UI_L1_W             252 /* expanded L1 plugin rail (collapses to 40px when 3 columns exist & L3 focused) */
-#define S5_UI_L2_W             230 /* always-expanded L2 secondary menu width */
-#define S5_UI_LIST_PAD         12  /* uniform 4-sided list outer padding & symmetric L/R padding around scrollbar */
-#define S5_UI_ROW_H            70
-#define S5_UI_ROW_STEP         70  /* seamless rows inside each list container */
-#define S5_UI_ROW_BAR_INSET    10  /* equal 10px left & 10px right spacing around the 4px vertical accent bar */
-#define S5_UI_ROW_BAR_W        4
-#define S5_UI_ROW_TEXT_PAD     (S5_UI_ROW_BAR_INSET + S5_UI_ROW_BAR_W + S5_UI_ROW_BAR_INSET) /* 24px */
-#define S5_UI_SB_W             S5_UI_ROW_BAR_W /* 4px scrollbar matching selected-row vertical accent bar */
-#define S5_UI_L1_COLLAPSED_PAD 18              /* generous symmetric L/R padding around collapsed L1 vertical bars */
-#define S5_UI_L1_COLLAPSED_W   (S5_UI_L1_COLLAPSED_PAD + S5_UI_ROW_BAR_W + S5_UI_L1_COLLAPSED_PAD) /* 40px */
-#define S5_UI_DOT_RIGHT_OFFSET 32              /* comfortable 21px margin from outer LED ring (r=11) to right screen edge */
 
 /* Exact layout-matched ellipsis truncation detector used by DISP full-text viewer in s5_ui_mgr.c */
 int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
@@ -1606,7 +1580,7 @@ static void ui_render_rail_col(int32_t surf_h, int32_t vp_h, int32_t hdr_h, int3
 
 /* ========================= MAIN CONTROL PANEL ========================= */
 
-static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h, int has_toast) {
+static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h, int has_toast, UiTouchFrame *frame) {
     uint32_t cursor = 0u, scroll_top = 0u, depth = 1u;
     S5UiHandle nav_stack[S5_UI_NAV_DEPTH];
     s5_ui_get_rail_view(&s_render_rail);
@@ -1614,6 +1588,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     S5UiHandle cur_page = nav_stack[depth - 1u];
 
     uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_PAGE_MAX_VIS);
+    ui_touch_capture_rows(frame, cur_page, scroll_top, total_items, s_render_vis_ids);
 
     /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */
@@ -1867,7 +1842,7 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
     int32_t vp_w = surf_w;
     int32_t vp_h = surf_h;
 #ifndef S5_HOST_TEST
-    uint32_t disp_idx = *(const volatile uint32_t *)(uintptr_t)0x0B14BFC0u;
+    uint32_t disp_idx = S5_VAR_UI_DISPLAY_INDEX;
     uint32_t mode0    = *(const volatile uint32_t *)(uintptr_t)0x0B14BFC8u;
     g_ui_diag.pb1_osd_w    = *(const volatile uint16_t *)(uintptr_t)0x0B3742ECu;
     g_ui_diag.pb1_osd_h    = *(const volatile uint16_t *)(uintptr_t)0x0B3742EEu;
@@ -1920,13 +1895,14 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 static S5UiDialogView s_render_dlg_snap;
 static char           s_render_toast_snap[S5_UI_TOAST_MAX];
 
-void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
+int s5_ui_render_touch_frame(uint32_t dpy, uint32_t surf, UiTouchFrame *frame) {
+    int result = UI_TOUCH_FRAME_SKIPPED;
     if (s_render_closed)
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
      *    Prevents drawing into OpenGL ES contexts, unbound contexts, or secondary surfaces. */
@@ -1934,12 +1910,12 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u) {
         g_ui_state.render_skip_cnt++;
         s5_ui_diag_event("SKIP", S5_UI_SKIP_REENTRANT, dpy, surf);
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
     }
 #else
     if (s_render_busy) {
         g_ui_state.render_skip_cnt++;
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
     }
     s_render_busy = 1u;
 #endif
@@ -1970,6 +1946,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         goto out_unlock;
     }
 
+    result = UI_TOUCH_FRAME_INVALID;
     int32_t surf_w = 960, surf_h = 640;
     int32_t qw = 0, qh = 0;
     uint32_t qw_ok = s5_fw_egl_query_surface(dpy, surf, EGL_WIDTH, &qw);
@@ -2063,7 +2040,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
 
     /* 3. Render Control Panel or active HUDs, then float Modal Dialog & Top Toast on top! */
     if (g_ui_state.visible)
-        ui_render_panel(vp_w, vp_h, surf_w, surf_h, has_toast);
+        ui_render_panel(vp_w, vp_h, surf_w, surf_h, has_toast, frame);
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
@@ -2073,8 +2050,13 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (has_toast)
         ui_render_toast(vp_w, surf_h, s_render_toast_snap, g_ui_state.visible ? 1 : 0);
 
-    if (ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf) == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
+    uint32_t draw_error = ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf);
+    if (draw_error == 0x1000u /* VG_BAD_HANDLE_ERROR */)
         ui_reset_gpu_handles();
+    if (frame && (g_ui_state.visible || has_dlg) && draw_error == 0u &&
+        vp_w == UI_REAR_WIDTH && vp_h == UI_REAR_HEIGHT && S5_VAR_UI_DISPLAY_INDEX == 0u) {
+        frame->buttons = has_dlg ? s_render_dlg_snap.btn_count : 0u;
+        result = UI_TOUCH_FRAME_LCD;
     }
 
     g_ui_state.render_count++;
@@ -2110,4 +2092,9 @@ out_unlock:
 #else
     s_render_busy = 0u;
 #endif
+    return result;
+}
+
+void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
+    (void)s5_ui_render_touch_frame(dpy, surf, 0);
 }
